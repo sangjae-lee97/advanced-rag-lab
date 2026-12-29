@@ -71,26 +71,18 @@ MIN_PAGE_CHARS = 30
 def load_pdf(document_id: str, path: Path) -> LoadedDocument:
     reader = PdfReader(str(path))
     doc = LoadedDocument(document_id=document_id, path=path, pages_total=len(reader.pages))
-    # ─────────────────────────────────────────────────────────────────────────────
-    # [TODO 1-1] 문서 로딩: 페이지마다 텍스트를 꺼내 정리한 뒤 doc.pages에 담는다.
-    #
-    # 아래 raise 줄을 지우고, 그 자리에 다음 코드를 그대로 쓴다(들여쓰기 4칸).
-    #
-    #     for i, page in enumerate(reader.pages, 1):          # 페이지 번호는 1부터
-    #         try:
-    #             raw = page.extract_text() or ""
-    #         except Exception as exc:  # noqa: BLE001 — 손상 페이지는 기록만 하고 건너뛴다
-    #             doc.error_pages.append({"page": i, "error": type(exc).__name__})
-    #             continue
-    #         text, hits = redact(normalize(raw))             # 정규화 → 개인정보 가림
-    #         for k, v in hits.items():
-    #             doc.pii_hits[k] = doc.pii_hits.get(k, 0) + v
-    #         if len(text) < MIN_PAGE_CHARS:                  # 거의 빈 페이지(이미지 전용 등)
-    #             doc.empty_pages.append(i)
-    #             continue
-    #         doc.pages.append(PageRecord(document_id, i, text))
-    #
-    # 확인: .\scripts\check-step.ps1 -Step 1 -Todo 1-1
-    # ─────────────────────────────────────────────────────────────────────────────
-    raise NotImplementedError("[TODO 1-1] loader.py의 load_pdf 페이지 반복문을 구현하세요.")
+    # [TODO 1-1] 완료: 페이지마다 텍스트 추출 → 정규화 → 개인정보 가림 → 짧은 페이지 제외
+    for i, page in enumerate(reader.pages, 1):
+        try:
+            raw = page.extract_text() or ""
+        except Exception as exc:  # noqa: BLE001 — 손상 페이지는 오류 레코드로 남긴다
+            doc.error_pages.append({"page": i, "error": type(exc).__name__})
+            continue
+        text, hits = redact(normalize(raw))
+        for k, v in hits.items():
+            doc.pii_hits[k] = doc.pii_hits.get(k, 0) + v
+        if len(text) < MIN_PAGE_CHARS:
+            doc.empty_pages.append(i)
+            continue
+        doc.pages.append(PageRecord(document_id, i, text))
     return doc
