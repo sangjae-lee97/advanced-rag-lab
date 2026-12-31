@@ -1,4 +1,4 @@
-import logging
+﻿import logging
 import os
 import re
 import secrets
@@ -167,159 +167,48 @@ def route(s: State):
     return {"route": "regulation" if is_regulation(s["question"]) else "prevention"}
 
 def retrieve_student_legacy(question: str, rpc: str) -> dict:
+    """RAG_DB_BACKEND=postgres: the student's own role and schema (scripts/student_db.py), legacy Top-4 only.
+    Account, schema and EXECUTE privilege are verified before the embedding request; no public fallback."""
     import json
     import math
-    import psycopg
     from psycopg import sql
     from psycopg.rows import dict_row
     from langchain_openai import OpenAIEmbeddings
-    from scripts.student_db import (
-        connect_student_db,
-        SCHEMA_RE,
-    )
+    from scripts.student_db import connect_student_db, vector_schema
 
     if rpc != "poc_match_chunks":
-        raise ValueError("Only legacy poc_match_chunks supported")
-
-    is_local = (
-        os.getenv("DB_HOST") == "127.0.0.1"
-        and os.getenv("DB_SSLMODE") == "disable"
-    )
-
-    if is_local:
-        schema = os.environ["DB_SCHEMA"]
-
-        if not SCHEMA_RE.fullmatch(schema):
-            raise ValueError("Invalid schema")
-
-        if os.environ["DB_USER"] != "postgres":
-            raise ValueError("Expected local postgres user")
-
-        conn = psycopg.connect(
-            host="127.0.0.1",
-            port=int(os.environ["DB_PORT"]),
-            dbname=os.environ["DB_NAME"],
-            user=os.environ["DB_USER"],
-            password=os.environ["DB_PASSWORD"],
-            sslmode="disable",
-            connect_timeout=10,
-        )
-
-        vector_type = "public.vector"
-
-    else:
-        conn, schema = connect_student_db()
-        vector_type = "extensions.vector"
-
+        raise ValueError("personal PostgreSQL backend supports only the legacy poc_match_chunks RPC")
+    conn, schema = connect_student_db()
+    vector_type = f"{vector_schema()}.vector"  # extensions (Supabase) or public (local development mode)
     sent = {}
-
     try:
-        if is_local:
-            conn.read_only = True
-
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT current_user,
-                           current_database(),
-                           host(inet_server_addr())
-                """)
-
-                if cur.fetchone() != (
-                    "postgres",
-                    os.environ["DB_NAME"],
-                    "127.0.0.1",
-                ):
-                    raise PermissionError(
-                        "Local DB identity mismatch"
-                    )
-
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT has_function_privilege("
-                "current_user, %s, 'EXECUTE')",
-                (
-                    f"{schema}.poc_match_chunks"
-                    f"({vector_type},integer)",
-                ),
-            )
-
+            cur.execute("SELECT has_function_privilege(current_user, %s, 'EXECUTE')",
+                        (f"{schema}.poc_match_chunks({vector_type},integer)",))
             if tuple(cur.fetchone() or ()) != (True,):
-                raise PermissionError(
-                    "Retrieval function EXECUTE missing"
-                )
-
+                raise PermissionError("personal retrieval function EXECUTE missing")
         conn.commit()
-
-        with counted_client(
-            sent, "embedding", LIVE_TIMEOUT_EMBED_S
-        ) as client:
-
-            embedder = OpenAIEmbeddings(
-                model="text-embedding-3-small",
-                request_timeout=LIVE_TIMEOUT_EMBED_S,
-                max_retries=0,
-                check_embedding_ctx_length=False,
-                http_client=client,
-            )
-
+        with counted_client(sent, "embedding", LIVE_TIMEOUT_EMBED_S) as client:
+            embedder = OpenAIEmbeddings(model="text-embedding-3-small", request_timeout=LIVE_TIMEOUT_EMBED_S,
+                                        max_retries=0, check_embedding_ctx_length=False, http_client=client)
             vector = embedder.embed_query(question)
-
-        if len(vector) != 1536 or not all(
-            isinstance(x, (int, float))
-            and math.isfinite(x)
-            for x in vector
-        ):
+        if len(vector) != 1536 or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in vector):
             raise ValueError("Invalid query embedding")
-
         with conn.transaction():
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute("SET TRANSACTION READ ONLY")
-                cur.execute(
-                    "SET LOCAL statement_timeout = '15s'"
-                )
-
-                query = sql.SQL(
-                    "SELECT id, source, page, "
-                    "content, similarity "
-                    f"FROM {{}}.poc_match_chunks"
-                    f"(%s::{vector_type}, %s)"
-                ).format(sql.Identifier(schema))
-
-                cur.execute(
-                    query,
-                    (
-                        json.dumps(vector, allow_nan=False),
-                        4,
-                    ),
-                )
-
+                cur.execute("SET LOCAL statement_timeout = '15s'")
+                cur.execute(sql.SQL("SELECT id, source, page, content, similarity "
+                                    f"FROM {{}}.poc_match_chunks(%s::{vector_type}, %s)").format(sql.Identifier(schema)),
+                            (json.dumps(vector, allow_nan=False), 4))
                 rows = cur.fetchall()
-
-        if not isinstance(rows, list) or any(
-            not isinstance(r, dict)
-            or not all(
-                k in r
-                for k in ("id", "source", "page", "content")
-            )
-            for r in rows
-        ):
+        if not isinstance(rows, list) or any(not isinstance(r, dict) or not all(k in r for k in ("id", "source", "page", "content")) for r in rows):
             raise ValueError("Invalid retrieval result")
-
-        return {
-            "evidence": rows,
-            "usage": {
-                "embedding_calls": 1,
-                "llm_calls": 0,
-                "http_requests": dict(sent),
-                "retrieval": {
-                    "backend": "postgres",
-                    "rpc": rpc,
-                    "candidates": len(rows),
-                    "retrieval_db_queries": 1,
-                },
-            },
-        }
-
+        # PostgreSQL is not HTTP: http_requests holds only what was sent over HTTP (the embedding); the DB query
+        # count is reported separately, never as a fabricated "db" HTTP request.
+        return {"evidence": rows, "usage": {"embedding_calls": 1, "llm_calls": 0, "http_requests": dict(sent),
+                                            "retrieval": {"backend": "postgres", "rpc": rpc, "candidates": len(rows),
+                                                          "retrieval_db_queries": 1}}}
     finally:
         conn.close()
 
